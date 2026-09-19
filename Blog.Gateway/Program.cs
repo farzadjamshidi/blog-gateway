@@ -1,7 +1,17 @@
 using Blog.Gateway;
+using Blog.Gateway.Setup;
+using Serilog;
 using Yarp.ReverseProxy.Forwarder;
 
 var builder = WebApplication.CreateBuilder(args);
+
+// Same shared MongoDB log store Blog.API writes to
+// (learning-notes/notes/49-distributed-tracing-correlation-ids.md) —
+// DatabaseType: None by default, so plain `dotnet run` behavior is
+// unchanged without Docker.
+builder.Services.AddSerilog();
+SerilogSetup.AddSerilog(builder.Configuration.GetSection("Logs").Get<LogSetupConfig>()!);
+builder.Host.UseSerilog();
 
 builder.Services.AddReverseProxy()
     .LoadFromConfig(builder.Configuration.GetSection("ReverseProxy"));
