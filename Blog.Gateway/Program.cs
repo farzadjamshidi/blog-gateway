@@ -33,6 +33,15 @@ builder.Services.AddReverseProxy()
         // after blog-blazor stopped attaching a Bearer header itself.
         transformBuilderContext.AddRequestTransform(async transformContext =>
         {
+            // OIDC session first (K4): its access token, refreshed when near expiry.
+            var oidcToken = await transformContext.HttpContext.RequestServices
+                .GetRequiredService<AccessTokenProvider>().GetAccessTokenAsync(transformContext.HttpContext);
+            if (oidcToken != null)
+            {
+                transformContext.ProxyRequest.Headers.Authorization = new AuthenticationHeaderValue("Bearer", oidcToken);
+                return;
+            }
+
             // No cookie at all (anonymous request, or a caller that
             // never logged in) — leave the request as-is. Blog.API's own
             // [Authorize] then 401s it, same as it always would have.
@@ -82,6 +91,9 @@ else
     builder.Services.AddDistributedMemoryCache();
 }
 
+// Login through Keycloak (Authorization Code + PKCE), session ticket in Redis.
+builder.AddBffOidc(redisConnectionString);
+
 // Plain, unnamed HttpClient factory — used by BffEndpoints.cs to forward
 // login/register requests to Blog.API. Deliberately separate from YARP's
 // own proxying (this is a real outgoing call the BFF endpoints make
@@ -107,6 +119,7 @@ var app = builder.Build();
 // reasoning as Blog.API and blog-notifications
 // (learning-notes/notes/39-docker-containerization.md).
 app.UseCors();
+app.UseAuthentication();
 app.MapBffEndpoints();
 app.MapReverseProxy();
 app.MapHealthChecks("/health");

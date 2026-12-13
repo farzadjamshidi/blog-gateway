@@ -1,4 +1,8 @@
 using System.Net.Http.Json;
+using Microsoft.AspNetCore.Authentication;
+using Microsoft.AspNetCore.Authentication.Cookies;
+using Microsoft.AspNetCore.Authentication.OpenIdConnect;
+using Microsoft.Extensions.Options;
 using Microsoft.Extensions.Caching.Distributed;
 
 namespace Blog.Gateway.Bff;
@@ -30,10 +34,20 @@ public static class BffEndpoints
         app.MapPost("/bff/register", async (HttpContext context, IHttpClientFactory httpClientFactory, IDistributedCache cache) =>
             await ForwardAndIssueSession(context, httpClientFactory, cache, blogApiAddress, "api/v1/Identity/register"));
 
+        // OIDC login (K4): redirect to Keycloak; after the code exchange, back to an allow-listed returnUrl.
+        app.MapGet("/bff/login", (string? returnUrl, IOptions<OidcSettings> settings) =>
+        {
+            var target = settings.Value.ValidateReturnUrl(returnUrl);
+            return target == null
+                ? Results.BadRequest("returnUrl is not allowed.")
+                : Results.Challenge(new AuthenticationProperties { RedirectUri = target },
+                    [OpenIdConnectDefaults.AuthenticationScheme]);
+        });
+
         // Deletes server-side state, not just the cookie — a stolen
         // cookie alone is useless once the session it points at no
         // longer resolves to a token.
-        app.MapPost("/bff/logout", async (HttpContext context, IDistributedCache cache) =>
+        app.MapPost("/bff/logout", async (HttpContext context, IDistributedCache cache, IOptions<OidcSettings> settings) =>
         {
             if (context.Request.Cookies.TryGetValue(SessionCookieName, out var sessionId))
             {
@@ -41,24 +55,38 @@ public static class BffEndpoints
             }
 
             context.Response.Cookies.Delete(SessionCookieName);
-            return Results.Ok();
+
+            var auth = await context.AuthenticateAsync(CookieAuthenticationDefaults.AuthenticationScheme);
+            if (!auth.Succeeded) return Results.Ok();
+
+            var target = settings.Value.ValidateReturnUrl(context.Request.Query["returnUrl"]);
+            if (target == null) return Results.BadRequest("returnUrl is not allowed.");
+
+            // POST only: a cross-site form can't send our SameSite=Lax cookie (logout CSRF).
+            // Ends the local session and the Keycloak SSO session, then returns to target.
+            return Results.SignOut(new AuthenticationProperties { RedirectUri = target },
+                [CookieAuthenticationDefaults.AuthenticationScheme, OpenIdConnectDefaults.AuthenticationScheme]);
         });
 
         // What blog-blazor's CustomAuthenticationStateProvider calls to
         // answer "is the current user logged in" — a presence check
-        // against the session store, not full JWT validation (the token
-        // itself isn't parsed or checked for expiry here). Matches the
-        // fidelity of the auth state this replaced, which never
-        // inspected the token either.
+        // against the session store, not full JWT validation.
         app.MapGet("/bff/me", async (HttpContext context, IDistributedCache cache) =>
         {
+            var auth = await context.AuthenticateAsync(CookieAuthenticationDefaults.AuthenticationScheme);
+            if (auth.Succeeded)
+            {
+                return Results.Ok(new MeResponse(auth.Principal!.FindFirst("name")?.Value,
+                    auth.Principal.FindFirst("email")?.Value));
+            }
+
             if (!context.Request.Cookies.TryGetValue(SessionCookieName, out var sessionId))
             {
                 return Results.Unauthorized();
             }
 
             var token = await cache.GetStringAsync(sessionId);
-            return string.IsNullOrEmpty(token) ? Results.Unauthorized() : Results.Ok();
+            return string.IsNullOrEmpty(token) ? Results.Unauthorized() : Results.Ok(new MeResponse(null, null));
         });
     }
 
@@ -129,4 +157,6 @@ public static class BffEndpoints
     // Mirrors Blog.API's RegisterUserDtoRes shape — just the one field
     // this endpoint actually needs to read back out.
     private record TokenResponse(string Token);
+
+    private record MeResponse(string? Name, string? Email);
 }
