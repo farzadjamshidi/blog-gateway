@@ -44,6 +44,16 @@ public static class BffEndpoints
                     [OpenIdConnectDefaults.AuthenticationScheme]);
         });
 
+        // Registration (K6): same flow, but Keycloak opens its sign-up page (OIDC prompt=create).
+        app.MapGet("/bff/register", (string? returnUrl, IOptions<OidcSettings> settings) =>
+        {
+            var target = settings.Value.ValidateReturnUrl(returnUrl);
+            return target == null
+                ? Results.BadRequest("returnUrl is not allowed.")
+                : Results.Challenge(new OpenIdConnectChallengeProperties { RedirectUri = target, Prompt = "create" },
+                    [OpenIdConnectDefaults.AuthenticationScheme]);
+        });
+
         // Deletes server-side state, not just the cookie — a stolen
         // cookie alone is useless once the session it points at no
         // longer resolves to a token.
@@ -56,11 +66,12 @@ public static class BffEndpoints
 
             context.Response.Cookies.Delete(SessionCookieName);
 
-            var auth = await context.AuthenticateAsync(CookieAuthenticationDefaults.AuthenticationScheme);
-            if (!auth.Succeeded) return Results.Ok();
-
             var target = settings.Value.ValidateReturnUrl(context.Request.Query["returnUrl"]);
             if (target == null) return Results.BadRequest("returnUrl is not allowed.");
+
+            // Old session only: nothing to end at Keycloak, just go back (Blazor logs out with a form post).
+            var auth = await context.AuthenticateAsync(CookieAuthenticationDefaults.AuthenticationScheme);
+            if (!auth.Succeeded) return Results.Redirect(target);
 
             // POST only: a cross-site form can't send our SameSite=Lax cookie (logout CSRF).
             // Ends the local session and the Keycloak SSO session, then returns to target.
@@ -69,13 +80,20 @@ public static class BffEndpoints
         });
 
         // What blog-blazor's CustomAuthenticationStateProvider calls to
-        // answer "is the current user logged in" — a presence check
-        // against the session store, not full JWT validation.
-        app.MapGet("/bff/me", async (HttpContext context, IDistributedCache cache) =>
+        // answer "is the current user logged in". OIDC session: only if its
+        // token is still usable (refreshed if needed). Old session: presence check.
+        app.MapGet("/bff/me", async (HttpContext context, IDistributedCache cache, AccessTokenProvider tokens) =>
         {
             var auth = await context.AuthenticateAsync(CookieAuthenticationDefaults.AuthenticationScheme);
             if (auth.Succeeded)
             {
+                // Session exists but the token can't be refreshed (Keycloak session ended): logged out.
+                if (await tokens.GetAccessTokenAsync(context) == null)
+                {
+                    await context.SignOutAsync(CookieAuthenticationDefaults.AuthenticationScheme);
+                    return Results.Unauthorized();
+                }
+
                 return Results.Ok(new MeResponse(auth.Principal!.FindFirst("name")?.Value,
                     auth.Principal.FindFirst("email")?.Value));
             }
